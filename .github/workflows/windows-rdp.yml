@@ -51,8 +51,13 @@ jobs:
         run: |
           npm install -g @opencode/cli
           opencode --version
-          
-      - name: 5. Keep Server Alive (48 Hours)
+      
+      - name: 5. Install WinRAR
+        run: |
+          winget install --id RARLab.WinRAR --exact --silent --accept-package-agreements --accept-source-agreements
+          Write-Host "WinRAR installed successfully!"
+
+      - name: 6. Keep Server Alive (48 Hours)
         run: |
           for ($i = 1; $i -le 2880; $i++) {
             Start-Sleep -Seconds 60
