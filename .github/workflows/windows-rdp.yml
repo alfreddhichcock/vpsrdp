@@ -22,6 +22,41 @@ jobs:
           Add-LocalGroupMember -Group "Administrators" -Member "NvDAdmin" -ErrorAction SilentlyContinue
           net user runneradmin P@ssw0rd1qazXSW@#
 
+      - name: 2.5. Install & Configure SSH + SFTP Server
+        run: |
+          # --- نصب OpenSSH Server ---
+          Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+          Set-Service -Name sshd -StartupType Automatic
+          Start-Service sshd
+
+          # --- باز کردن پورت SSH در فایروال ---
+          New-NetFirewallRule -Name "OpenSSH-Server-In-TCP" `
+            -DisplayName "OpenSSH Server (sshd)" `
+            -Enabled True -Direction Inbound -Protocol TCP `
+            -Action Allow -LocalPort 22 -ErrorAction SilentlyContinue
+
+          # --- پیکربندی sshd برای SFTP و Shell ---
+          $sshdConfig = "C:\ProgramData\ssh\sshd_config"
+          $config = Get-Content $sshdConfig
+
+          # فعال‌سازی SFTP subsystem (اگر نبود اضافه کن)
+          if (-not ($config -match "Subsystem\s+sftp")) {
+            Add-Content $sshdConfig "`nSubsystem sftp sftp-server.exe"
+          }
+
+          # فعال‌سازی احراز هویت با رمز عبور
+          (Get-Content $sshdConfig) -replace '#PasswordAuthentication yes','PasswordAuthentication yes' `
+            -replace '#PermitRootLogin','PermitRootLogin' | Set-Content $sshdConfig
+
+          # اجازه ورود کاربران ادمین
+          Add-Content $sshdConfig "`nAllowUsers NvDAdmin runneradmin"
+
+          # --- ریستارت سرویس برای اعمال تغییرات ---
+          Restart-Service sshd
+          Start-Sleep -Seconds 3
+
+          Write-Host "SSH/SFTP server configured on port 22."
+
       - name: 3. Install & Connect Tailscale VPN
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
@@ -41,94 +76,25 @@ jobs:
           
           Write-Host ""
           Write-Host "==================================================" -ForegroundColor Green
-          Write-Host "  >>> RDP SERVER IS READY! <<<" -ForegroundColor Cyan
+          Write-Host "  >>> RDP / SSH / SFTP SERVER IS READY! <<<" -ForegroundColor Cyan
           Write-Host "  Tailscale IP : $ts_ip" -ForegroundColor Yellow
-          Write-Host "  Username     : NvdAdmin" -ForegroundColor Yellow
-          Write-Host "  Password     : P@ssw0rd1qazXSW@#" -ForegroundColor Yellow
-          Write-Host "  >> Open mstsc and connect to: $ts_ip" -ForegroundColor Magenta
-          Write-Host "==================================================" -ForegroundColor Green
-
-      - name: 3.5. Install & Configure OpenSSH (SSH + SFTP)
-        run: |
-          Write-Host "=== Installing OpenSSH Server ===" -ForegroundColor Cyan
-
-          # 1. Install OpenSSH Server capability
-          $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*'
-          if ($cap.State -ne 'Installed') {
-              Add-WindowsCapability -Online -Name $cap.Name
-              Write-Host "OpenSSH Server installed." -ForegroundColor Green
-          } else {
-              Write-Host "OpenSSH Server already installed." -ForegroundColor Yellow
-          }
-
-          # 2. Start sshd and set to automatic
-          Set-Service -Name sshd -StartupType 'Automatic'
-          Start-Service sshd
-          Write-Host "sshd service started and set to Automatic." -ForegroundColor Green
-
-          # 3. Firewall rule for port 22
-          if (!(Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue)) {
-              New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' `
-                  -DisplayName 'OpenSSH Server (sshd)' `
-                  -Enabled True `
-                  -Direction Inbound `
-                  -Protocol TCP `
-                  -Action Allow `
-                  -LocalPort 22
-              Write-Host "Firewall rule for SSH (port 22) created." -ForegroundColor Green
-          } else {
-              Write-Host "Firewall rule for SSH already exists." -ForegroundColor Yellow
-          }
-
-          # 4. Ensure SFTP subsystem is enabled in sshd_config
-          $sshdConfig = "$env:ProgramData\ssh\sshd_config"
-          if (Test-Path $sshdConfig) {
-              $content = Get-Content $sshdConfig -Raw
-              if ($content -notmatch "(?m)^\s*Subsystem\s+sftp") {
-                  Add-Content -Path $sshdConfig -Value "`nSubsystem sftp sftp-server.exe"
-                  Write-Host "SFTP subsystem added to sshd_config." -ForegroundColor Green
-                  Restart-Service sshd
-              } else {
-                  Write-Host "SFTP subsystem already configured." -ForegroundColor Yellow
-              }
-          } else {
-              Write-Host "sshd_config not found! Creating default..." -ForegroundColor Red
-              New-Item -ItemType Directory -Force -Path "$env:ProgramData\ssh" | Out-Null
-              @"
-Port 22
-Subsystem sftp sftp-server.exe
-PasswordAuthentication yes
-PubkeyAuthentication yes
-"@ | Out-File -FilePath $sshdConfig -Encoding ASCII
-              Restart-Service sshd
-          }
-
-          # 5. Make sure PasswordAuthentication is enabled (default user auth for SSH/SFTP)
-          $content = Get-Content $sshdConfig -Raw
-          if ($content -match "(?m)^\s*PasswordAuthentication\s+no") {
-              (Get-Content $sshdConfig) -replace '(?m)^\s*PasswordAuthentication\s+no', 'PasswordAuthentication yes' | Set-Content $sshdConfig
-              Restart-Service sshd
-              Write-Host "PasswordAuthentication enabled." -ForegroundColor Green
-          }
-
-          # 6. Get Tailscale IP for display
-          $ts_ip = & "C:\Program Files\Tailscale\tailscale.exe" ip -4 2>$null
-          if (-not $ts_ip) { $ts_ip = "unknown (check Tailscale)" }
-
-          # 7. Show service status
-          $svc = Get-Service sshd
-          Write-Host ""
-          Write-Host "==================================================" -ForegroundColor Green
-          Write-Host "  >>> SSH & SFTP SERVER IS READY! <<<" -ForegroundColor Cyan
-          Write-Host "  Tailscale IP : $ts_ip" -ForegroundColor Yellow
-          Write-Host "  SSH Port     : 22" -ForegroundColor Yellow
           Write-Host "  Username     : NvDAdmin" -ForegroundColor Yellow
           Write-Host "  Password     : P@ssw0rd1qazXSW@#" -ForegroundColor Yellow
-          Write-Host "  sshd status  : $($svc.Status)" -ForegroundColor Yellow
-          Write-Host "" -ForegroundColor Green
+          Write-Host "  >> RDP  : mstsc -> $ts_ip" -ForegroundColor Magenta
           Write-Host "  >> SSH  : ssh NvDAdmin@$ts_ip" -ForegroundColor Magenta
-          Write-Host "  >> SFTP : sftp NvDAdmin@$ts_ip  (or WinSCP/FileZilla)" -ForegroundColor Magenta
+          Write-Host "  >> SFTP : sftp NvDAdmin@$ts_ip  (یا WinSCP/FileZilla)" -ForegroundColor Magenta
           Write-Host "==================================================" -ForegroundColor Green
+
+      - name: 3.5. Restrict SSH to Tailscale IP Only (Security)
+        run: |
+          $ts_ip = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
+          $sshdConfig = "C:\ProgramData\ssh\sshd_config"
+          if (-not ((Get-Content $sshdConfig) -match "ListenAddress")) {
+            Add-Content $sshdConfig "`nListenAddress $ts_ip"
+          }
+          Restart-Service sshd
+          Start-Sleep -Seconds 2
+          Write-Host "SSH is now listening only on Tailscale IP: $ts_ip"
 
       - name: 4. Install OpenCode CLI
         run: |
