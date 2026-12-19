@@ -480,6 +480,7 @@ jobs:
             -Uri "http://$env:TAILSCALE_IP`:$env:OPENCODE_PORT/api/info" `
             -Authentication Basic `
             -Credential $credential `
+            -AllowUnencryptedAuthentication `
             -TimeoutSec 30
 
           Write-Host "======================================"
