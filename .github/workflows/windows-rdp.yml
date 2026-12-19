@@ -560,20 +560,50 @@ jobs:
       - name: 13. Keep Server Alive
         shell: pwsh
         run: |
+          $ApiUrl = "http://127.0.0.1:$env:OPENCODE_PORT/doc"
+
+          Write-Host "Monitoring OpenCode API..."
+
           for ($i = 1; $i -le 350; $i++) {
 
             Start-Sleep -Seconds 60
 
-            $process = Get-Process `
-              -Id $env:OPENCODE_PID `
-              -ErrorAction SilentlyContinue
+            try {
+              $connection = Test-NetConnection `
+                -ComputerName "127.0.0.1" `
+                -Port $env:OPENCODE_PORT `
+                -InformationLevel Quiet `
+                -WarningAction SilentlyContinue
 
-            if (-not $process) {
-              throw "OpenCode server stopped unexpectedly."
+              if (-not $connection) {
+                Write-Warning "OpenCode port is not responding."
+
+                # Give the server a short recovery period
+                Start-Sleep -Seconds 10
+
+                $connection = Test-NetConnection `
+                  -ComputerName "127.0.0.1" `
+                  -Port $env:OPENCODE_PORT `
+                  -InformationLevel Quiet `
+                  -WarningAction SilentlyContinue
+
+                if (-not $connection) {
+                  Write-Host "OpenCode server logs:"
+                  Get-Content "$env:TEMP\opencode-error.log" `
+                    -Tail 50 `
+                    -ErrorAction SilentlyContinue
+
+                  throw "OpenCode API is no longer reachable."
+                }
+              }
+
+            }
+            catch {
+              throw "OpenCode monitoring failed: $($_.Exception.Message)"
             }
 
             if ($i % 5 -eq 0) {
-              Write-Host "[$i/350] Server running..."
+              Write-Host "[$i/350] OpenCode API is responding."
             }
           }
 
