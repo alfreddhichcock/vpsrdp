@@ -3,6 +3,15 @@ name: Windows Cloud RDP + OpenCode API
 
 on:
   workflow_dispatch:
+    inputs:
+      admin_password:
+        description: "Windows administrator password (16+ characters)"
+        required: true
+        type: string
+      opencode_password:
+        description: "OpenCode API password (16+ characters)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,19 +20,9 @@ concurrency:
   group: windows-cloud-rdp
   cancel-in-progress: true
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
 env:
   ADMIN_USERNAME: NvDAdmin
-  ADMIN_PASSWORD: "SeemsLikeICareTooMuch*13"
-
-  OPENCODE_SERVER_USERNAME: opencode
-  OPENCODE_SERVER_PASSWORD: "SeemsLikeICareTooMuch*13"
-
   TAILSCALE_HOSTNAME: github-rdp-server
-
   OPENCODE_PORT: 4096
 
 jobs:
@@ -49,8 +48,38 @@ jobs:
       - name: 2. Create Admin Account
         shell: pwsh
         run: |
+          $event = Get-Content $env:GITHUB_EVENT_PATH -Raw |
+            ConvertFrom-Json
+
+          $AdminPasswordPlain = [string]$event.inputs.admin_password
+
+          if ([string]::IsNullOrWhiteSpace($AdminPasswordPlain)) {
+            throw "Admin password is missing."
+          }
+
+          Write-Output "::add-mask::$AdminPasswordPlain"
+
+          if ($AdminPasswordPlain.Length -lt 16) {
+            throw "Admin password must contain at least 16 characters."
+          }
+
+          if (
+            $AdminPasswordPlain -notmatch '[A-Z]' -or
+            $AdminPasswordPlain -notmatch '[a-z]' -or
+            $AdminPasswordPlain -notmatch '[0-9]' -or
+            $AdminPasswordPlain -notmatch '[^a-zA-Z0-9]'
+          ) {
+            throw "Password must contain uppercase, lowercase, number and symbol."
+          }
+
+          if ($AdminPasswordPlain -match [regex]::Escape($env:ADMIN_USERNAME)) {
+            throw "Password must not contain the username."
+          }
+
           $Password = ConvertTo-SecureString `
-            $env:ADMIN_PASSWORD -AsPlainText -Force
+            $AdminPasswordPlain `
+            -AsPlainText `
+            -Force
 
           $User = Get-LocalUser `
             -Name $env:ADMIN_USERNAME `
@@ -60,20 +89,40 @@ jobs:
             Set-LocalUser `
               -Name $env:ADMIN_USERNAME `
               -Password $Password
+
+            Write-Host "Existing administrator password updated."
           }
           else {
             New-LocalUser `
               -Name $env:ADMIN_USERNAME `
               -Password $Password `
-              -PasswordNeverExpires
+              -PasswordNeverExpires `
+              -AccountNeverExpires
+
+            Write-Host "Administrator account created."
           }
 
-          Add-LocalGroupMember `
-            -Group "Administrators" `
-            -Member $env:ADMIN_USERNAME `
-            -ErrorAction SilentlyContinue
+          $User = Get-LocalUser -Name $env:ADMIN_USERNAME
+
+          $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+
+          $Membership = Get-LocalGroupMember `
+            -Group $AdminGroup `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.SID.Value -eq $User.SID.Value
+            }
+
+          if (-not $Membership) {
+            Add-LocalGroupMember `
+              -Group $AdminGroup `
+              -Member $User
+          }
 
           Write-Host "Administrator account configured."
+
+          $AdminPasswordPlain = $null
+          $Password = $null
 
       # ==========================================
       # 3. ENABLE RDP
@@ -87,7 +136,7 @@ jobs:
             -Name "fDenyTSConnections" `
             -Value 0
 
-          # Keep NLA enabled
+          # Keep Network Level Authentication enabled
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name "UserAuthentication" `
@@ -99,7 +148,7 @@ jobs:
           Write-Host "RDP enabled."
 
       # ==========================================
-      # 4. INSTALL TAILSCALE
+      # 4. INSTALL & CONNECT TAILSCALE
       # ==========================================
 
       - name: 4. Install & Connect Tailscale
@@ -108,7 +157,7 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
-            throw "TAILSCALE_AUTHKEY is missing"
+            throw "TAILSCALE_AUTHKEY is missing."
           }
 
           $Installer = "$env:TEMP\tailscale.msi"
@@ -117,20 +166,30 @@ jobs:
             "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
             -OutFile $Installer
 
-          Start-Process msiexec.exe `
+          $InstallProcess = Start-Process `
+            -FilePath "msiexec.exe" `
             -ArgumentList "/i `"$Installer`" /quiet /norestart" `
-            -Wait
+            -Wait `
+            -PassThru
+
+          if ($InstallProcess.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed."
+          }
 
           Start-Sleep -Seconds 5
 
           $Tailscale = "C:\Program Files\Tailscale\tailscale.exe"
 
+          if (-not (Test-Path $Tailscale)) {
+            throw "Tailscale executable not found."
+          }
+
           & $Tailscale up `
-            --authkey="$env:TAILSCALE_AUTHKEY" `
-            --hostname="$env:TAILSCALE_HOSTNAME"
+            "--authkey=$env:TAILSCALE_AUTHKEY" `
+            "--hostname=$env:TAILSCALE_HOSTNAME"
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Tailscale connection failed"
+            throw "Tailscale connection failed."
           }
 
           Start-Sleep -Seconds 5
@@ -138,7 +197,7 @@ jobs:
           $ts_ip = (& $Tailscale ip -4).Trim()
 
           if (-not $ts_ip) {
-            throw "Could not obtain Tailscale IP"
+            throw "Could not obtain Tailscale IP."
           }
 
           "TAILSCALE_IP=$ts_ip" >> $env:GITHUB_ENV
@@ -163,9 +222,21 @@ jobs:
               -Name OpenSSH.Server~~~~0.0.1.0
           }
 
+          $capability = Get-WindowsCapability `
+            -Online `
+            -Name OpenSSH.Server~~~~0.0.1.0
+
+          if ($capability.State -ne "Installed") {
+            throw "OpenSSH Server installation failed."
+          }
+
           $sshKeygen = "$env:WINDIR\System32\OpenSSH\ssh-keygen.exe"
 
           & $sshKeygen -A
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "SSH host key generation failed."
+          }
 
           Write-Host "OpenSSH installed."
 
@@ -176,9 +247,12 @@ jobs:
       - name: 6. Configure SSH and SFTP
         shell: pwsh
         run: |
+          if (-not $env:TAILSCALE_IP) {
+            throw "Tailscale IP is unavailable."
+          }
+
           $sshdConfig = "C:\ProgramData\ssh\sshd_config"
 
-          # Dedicated configuration for this runner
           $config = @"
           Port 22
           AddressFamily inet
@@ -202,20 +276,22 @@ jobs:
           & $sshd -t -f $sshdConfig
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Invalid SSH configuration"
+            throw "Invalid SSH configuration."
           }
 
-          # Remove the default unrestricted SSH rule
+          # Disable default unrestricted SSH firewall rule
           Get-NetFirewallRule `
             -Name "OpenSSH-Server-In-TCP" `
             -ErrorAction SilentlyContinue |
             Disable-NetFirewallRule
 
+          # Remove previous custom rule if present
           Get-NetFirewallRule `
             -DisplayName "SSH Tailscale Only" `
             -ErrorAction SilentlyContinue |
             Remove-NetFirewallRule
 
+          # Allow SSH only from Tailscale network
           New-NetFirewallRule `
             -DisplayName "SSH Tailscale Only" `
             -Direction Inbound `
@@ -226,7 +302,9 @@ jobs:
 
           Set-Service -Name sshd -StartupType Automatic
 
-          Start-Service sshd
+          if ((Get-Service sshd).Status -ne "Running") {
+            Start-Service sshd
+          }
 
           Write-Host "SSH and SFTP ready."
 
@@ -251,13 +329,20 @@ jobs:
       - name: 8. Install OpenCode CLI
         shell: pwsh
         run: |
-          npm install -g @opencode/cli
+          npm install -g @opencode/cli@latest
 
           if ($LASTEXITCODE -ne 0) {
-            throw "OpenCode installation failed"
+            throw "OpenCode installation failed."
           }
 
-          opencode --version
+          $OpenCodeVersion = & opencode --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "OpenCode CLI verification failed."
+          }
+
+          Write-Host "OpenCode installed:"
+          Write-Host $OpenCodeVersion
 
       # ==========================================
       # 9. CONFIGURE OPENCODE API FIREWALL
@@ -288,6 +373,34 @@ jobs:
       - name: 10. Start OpenCode API Server
         shell: pwsh
         run: |
+          $event = Get-Content $env:GITHUB_EVENT_PATH -Raw |
+            ConvertFrom-Json
+
+          $OpenCodePassword = [string]$event.inputs.opencode_password
+
+          if ([string]::IsNullOrWhiteSpace($OpenCodePassword)) {
+            throw "OpenCode password is missing."
+          }
+
+          Write-Output "::add-mask::$OpenCodePassword"
+
+          if ($OpenCodePassword.Length -lt 16) {
+            throw "OpenCode password must contain at least 16 characters."
+          }
+
+          if (
+            $OpenCodePassword -notmatch '[A-Z]' -or
+            $OpenCodePassword -notmatch '[a-z]' -or
+            $OpenCodePassword -notmatch '[0-9]' -or
+            $OpenCodePassword -notmatch '[^a-zA-Z0-9]'
+          ) {
+            throw "OpenCode password must contain uppercase, lowercase, number and symbol."
+          }
+
+          if (-not $env:TAILSCALE_IP) {
+            throw "Tailscale IP is unavailable."
+          }
+
           $WorkDir = "$env:RUNNER_TEMP\opencode-workspace"
 
           New-Item `
@@ -298,47 +411,86 @@ jobs:
           $stdout = "$env:TEMP\opencode-out.log"
           $stderr = "$env:TEMP\opencode-error.log"
 
-          $process = Start-Process `
-            -FilePath "opencode" `
-            -ArgumentList @(
-              "serve",
-              "--hostname", "0.0.0.0",
-              "--port", "$env:OPENCODE_PORT"
-            ) `
-            -WorkingDirectory $WorkDir `
-            -PassThru `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdout `
-            -RedirectStandardError $stderr
+          # Locate the Windows npm command shim
+          $OpenCodeCmd = where.exe opencode.cmd 2>$null |
+            Select-Object -First 1
+
+          if (-not $OpenCodeCmd) {
+            throw "Could not locate opencode.cmd."
+          }
+
+          Write-Host "OpenCode command shim located."
+
+          # OpenCode V2 uses HTTP Basic authentication.
+          # The username is fixed to: opencode
+          $env:OPENCODE_SERVER_PASSWORD = $OpenCodePassword
+
+          try {
+            # Run the .cmd shim through cmd.exe.
+            # Do not pass the .cmd file directly to Start-Process.
+            $CommandLine = '""{0}" serve --hostname {1} --port {2}"' -f `
+              $OpenCodeCmd, `
+              $env:TAILSCALE_IP, `
+              $env:OPENCODE_PORT
+
+            $process = Start-Process `
+              -FilePath $env:ComSpec `
+              -ArgumentList "/d /s /c $CommandLine" `
+              -WorkingDirectory $WorkDir `
+              -PassThru `
+              -WindowStyle Hidden `
+              -RedirectStandardOutput $stdout `
+              -RedirectStandardError $stderr
+          }
+          finally {
+            Remove-Item Env:\OPENCODE_SERVER_PASSWORD `
+              -ErrorAction SilentlyContinue
+          }
+
+          if (-not $process) {
+            throw "Could not create OpenCode server process."
+          }
 
           "OPENCODE_PID=$($process.Id)" >> $env:GITHUB_ENV
 
-          Start-Sleep -Seconds 10
+          Start-Sleep -Seconds 12
 
           $process.Refresh()
 
           if ($process.HasExited) {
+            Write-Host "OpenCode stdout:"
+            Get-Content $stdout -ErrorAction SilentlyContinue
+
+            Write-Host "OpenCode stderr:"
             Get-Content $stderr -ErrorAction SilentlyContinue
-            throw "OpenCode server failed to start"
+
+            throw "OpenCode server failed to start."
           }
 
           $credential = New-Object System.Management.Automation.PSCredential(
-            $env:OPENCODE_SERVER_USERNAME,
+            "opencode",
             (ConvertTo-SecureString `
-              $env:OPENCODE_SERVER_PASSWORD `
-              -AsPlainText -Force)
+              $OpenCodePassword `
+              -AsPlainText `
+              -Force)
           )
 
+          # Test the API using the Tailscale interface
           $health = Invoke-RestMethod `
-            -Uri "http://127.0.0.1:$env:OPENCODE_PORT/api/info" `
+            -Uri "http://$env:TAILSCALE_IP`:$env:OPENCODE_PORT/api/info" `
             -Authentication Basic `
-            -Credential $credential
+            -Credential $credential `
+            -TimeoutSec 30
 
           Write-Host "======================================"
           Write-Host "OPENCODE API READY"
-          Write-Host "Version: $($health.version)"
+          Write-Host "Authentication: Enabled"
+          Write-Host "Username: opencode"
           Write-Host "Port: $env:OPENCODE_PORT"
           Write-Host "======================================"
+
+          $OpenCodePassword = $null
+          $credential = $null
 
       # ==========================================
       # 11. INSTALL WINRAR
@@ -376,6 +528,7 @@ jobs:
           Write-Host ""
           Write-Host "RDP:"
           Write-Host "mstsc /v:$env:TAILSCALE_IP"
+          Write-Host "Username: .\$env:ADMIN_USERNAME"
 
           Write-Host ""
           Write-Host "SSH:"
@@ -392,6 +545,9 @@ jobs:
           Write-Host ""
           Write-Host "OpenCode API Documentation:"
           Write-Host "http://$env:TAILSCALE_IP`:$env:OPENCODE_PORT/doc"
+
+          Write-Host ""
+          Write-Host "OpenCode Username: opencode"
 
           Write-Host ""
           Write-Host "=========================================="
