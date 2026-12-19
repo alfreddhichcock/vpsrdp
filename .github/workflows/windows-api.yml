@@ -1,0 +1,228 @@
+name: Windows OpenCode API (Tailscale Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      opencode_password:
+        description: "OpenCode API password (minimum 16 characters)"
+        required: true
+        type: string
+
+jobs:
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Mask input
+        shell: pwsh
+        env:
+          OPENCODE_PASSWORD: ${{ inputs.opencode_password }}
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          Write-Host "::add-mask::$env:OPENCODE_PASSWORD"
+          Write-Host "::add-mask::$env:TAILSCALE_AUTHKEY"
+
+          if ($env:OPENCODE_PASSWORD.Length -lt 16) {
+            throw "OpenCode password must be at least 16 characters."
+          }
+
+          if (-not $env:TAILSCALE_AUTHKEY) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
+          }
+
+      - name: Install OpenCode
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          npm install --global opencode-ai@latest
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "OpenCode installation failed."
+          }
+
+          opencode --version
+
+      - name: Install and Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Installer = "$env:TEMP\tailscale-setup.msi"
+          $Url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+
+          Invoke-WebRequest -Uri $Url -OutFile $Installer
+
+          $Install = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$Installer`" /qn /norestart" `
+            -Wait -PassThru
+
+          if ($Install.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($Install.ExitCode)"
+          }
+
+          $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $Tailscale)) {
+            throw "Tailscale executable not found."
+          }
+
+          Start-Service Tailscale
+
+          & $Tailscale up --authkey="$env:TAILSCALE_AUTHKEY" --accept-dns=true
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          $TailscaleIP = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $TailscaleIP = (& $Tailscale ip -4 2>$null | Select-Object -First 1)
+
+            if ($TailscaleIP -match '^\d{1,3}(\.\d{1,3}){3}$') {
+              break
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $TailscaleIP) {
+            throw "Could not obtain Tailscale IPv4 address."
+          }
+
+          "TAILSCALE_IP=$TailscaleIP" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          Write-Host "Tailscale connected."
+
+      - name: Configure API Firewall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Port = 4096
+
+          Get-NetFirewallRule -DisplayName "OpenCode API Tailscale Only" -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "OpenCode API Tailscale Only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort $Port `
+            -RemoteAddress "100.64.0.0/10" `
+            -Profile Any
+
+          Write-Host "Port $Port is allowed only from Tailscale addresses."
+
+      - name: Start OpenCode API and Keep Alive
+        shell: pwsh
+        env:
+          OPENCODE_PASSWORD: ${{ inputs.opencode_password }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Port = 4096
+          $HostIP = $env:TAILSCALE_IP
+          $Password = $env:OPENCODE_PASSWORD
+
+          # OpenCode V2 uses OPENCODE_PASSWORD.
+          # The Basic Auth username is "opencode".
+          $env:OPENCODE_PASSWORD = $Password
+
+          $OpenCodeCmd = where.exe opencode |
+            Where-Object { $_ -like "*.cmd" } |
+            Select-Object -First 1
+
+          if (-not $OpenCodeCmd) {
+            throw "OpenCode CMD launcher was not found."
+          }
+
+          Write-Host "Starting OpenCode API..."
+
+          $CommandLine = '/d /s /c ""{0}" serve --hostname {1} --port {2}"' -f `
+            $OpenCodeCmd, $HostIP, $Port
+
+          $Process = Start-Process `
+            -FilePath $env:ComSpec `
+            -ArgumentList $CommandLine `
+            -WindowStyle Hidden `
+            -PassThru
+
+          # Prepare Basic Authentication header
+          $AuthBytes = [System.Text.Encoding]::UTF8.GetBytes("opencode:$Password")
+          $AuthValue = [Convert]::ToBase64String($AuthBytes)
+
+          $Headers = @{
+            Authorization = "Basic $AuthValue"
+          }
+
+          $ApiUrl = "http://${HostIP}:${Port}/api/info"
+
+          # Wait for API startup
+          $Ready = $false
+
+          for ($i = 0; $i -lt 60; $i++) {
+            try {
+              $Response = Invoke-RestMethod `
+                -Uri $ApiUrl `
+                -Headers $Headers `
+                -TimeoutSec 5
+
+              if ($null -ne $Response) {
+                $Ready = $true
+                break
+              }
+            }
+            catch {
+              Start-Sleep -Seconds 3
+            }
+          }
+
+          if (-not $Ready) {
+            throw "OpenCode API did not become available. Check the startup configuration and runner logs."
+          }
+
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "        OPENCODE API READY"
+          Write-Host "======================================"
+          Write-Host "Tailscale IP : $HostIP"
+          Write-Host "API URL      : http://${HostIP}:${Port}"
+          Write-Host "API Info     : $ApiUrl"
+          Write-Host "API Docs     : http://${HostIP}:${Port}/doc"
+          Write-Host "Username     : opencode"
+          Write-Host "Password     : (the password entered at launch)"
+          Write-Host "======================================"
+
+          # Keep the API process alive and check its health
+          $EndTime = (Get-Date).AddMinutes(330)
+
+          while ((Get-Date) -lt $EndTime) {
+            Start-Sleep -Seconds 30
+
+            try {
+              $Response = Invoke-RestMethod `
+                -Uri $ApiUrl `
+                -Headers $Headers `
+                -TimeoutSec 10
+
+              if ($null -eq $Response) {
+                throw "Empty API response."
+              }
+            }
+            catch {
+              Write-Host "OpenCode API health check failed."
+              throw "OpenCode API is no longer reachable."
+            }
+
+            if ($Process.HasExited) {
+              throw "OpenCode launcher process exited unexpectedly."
+            }
+          }
+
+          Write-Host "Keep-alive period finished."
