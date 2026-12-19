@@ -1,0 +1,256 @@
+name: Windows RDP + SSH SFTP + OpenCode (No API)
+
+on:
+  workflow_dispatch:
+    inputs:
+      admin_password:
+        description: "Password for the Windows admin account (minimum 16 characters)"
+        required: true
+        type: string
+
+jobs:
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Mask input
+        shell: pwsh
+        env:
+          ADMIN_PASSWORD: ${{ inputs.admin_password }}
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          Write-Host "::add-mask::$env:ADMIN_PASSWORD"
+          Write-Host "::add-mask::$env:TAILSCALE_AUTHKEY"
+
+          if ($env:ADMIN_PASSWORD.Length -lt 16) {
+            throw "Password must be at least 16 characters."
+          }
+
+          if (-not $env:TAILSCALE_AUTHKEY) {
+            throw "TAILSCALE_AUTHKEY secret is missing."
+          }
+
+      - name: Install OpenCode CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+            throw "Node.js is not available on this runner."
+          }
+
+          npm install --global opencode-ai@latest
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "OpenCode installation failed."
+          }
+
+          $OpenCode = Get-Command opencode -ErrorAction Stop
+          Write-Host "OpenCode installed: $($OpenCode.Source)"
+          opencode --version
+
+          Write-Host "OpenCode API will NOT be started in this workflow."
+
+      - name: Create Windows Admin Account
+        shell: pwsh
+        env:
+          ADMIN_PASSWORD: ${{ inputs.admin_password }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Username = "rdpadmin"
+          $SecurePassword = ConvertTo-SecureString $env:ADMIN_PASSWORD -AsPlainText -Force
+
+          $User = Get-LocalUser -Name $Username -ErrorAction SilentlyContinue
+
+          if ($User) {
+            Set-LocalUser -Name $Username -Password $SecurePassword
+          }
+          else {
+            New-LocalUser `
+              -Name $Username `
+              -Password $SecurePassword `
+              -Description "Remote access account" `
+              -PasswordNeverExpires
+          }
+
+          $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+          Add-LocalGroupMember -Group $AdminGroup.Name -Member $Username -ErrorAction SilentlyContinue
+
+          $RdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+          Add-LocalGroupMember -Group $RdpGroup.Name -Member $Username -ErrorAction SilentlyContinue
+
+          Write-Host "Windows account configured."
+
+      - name: Install and Configure OpenSSH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Capability = Get-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0"
+
+          if ($Capability.State -ne "Installed") {
+            Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0"
+          }
+
+          Set-Service -Name sshd -StartupType Automatic
+          Start-Service -Name sshd
+
+          $ConfigPath = "$env:ProgramData\ssh\sshd_config"
+
+          if (Test-Path $ConfigPath) {
+            $Config = Get-Content $ConfigPath
+
+            if ($Config -match '^\s*#?\s*PasswordAuthentication\s+') {
+              $Config = $Config -replace '^\s*#?\s*PasswordAuthentication\s+.*$', 'PasswordAuthentication yes'
+            }
+            else {
+              $Config += "PasswordAuthentication yes"
+            }
+
+            Set-Content -Path $ConfigPath -Value $Config
+          }
+
+          Restart-Service sshd
+
+          Write-Host "SSH and SFTP configured."
+
+      - name: Install and Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Installer = "$env:TEMP\tailscale-setup.msi"
+          $Url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+
+          Invoke-WebRequest -Uri $Url -OutFile $Installer
+          $Install = Start-Process msiexec.exe `
+            -ArgumentList "/i `"$Installer`" /qn /norestart" `
+            -Wait -PassThru
+
+          if ($Install.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($Install.ExitCode)"
+          }
+
+          $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $Tailscale)) {
+            throw "Tailscale executable not found."
+          }
+
+          Start-Service Tailscale
+
+          & $Tailscale up --authkey="$env:TAILSCALE_AUTHKEY" --accept-dns=true
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          $TailscaleIP = $null
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $TailscaleIP = (& $Tailscale ip -4 2>$null | Select-Object -First 1)
+
+            if ($TailscaleIP -match '^\d{1,3}(\.\d{1,3}){3}$') {
+              break
+            }
+
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $TailscaleIP) {
+            throw "Could not obtain Tailscale IPv4 address."
+          }
+
+          "TAILSCALE_IP=$TailscaleIP" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Tailscale connected."
+
+      - name: Configure RDP and Tailscale Firewall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Enable Remote Desktop
+          Set-ItemProperty `
+            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" `
+            -Value 0
+
+          Set-ItemProperty `
+            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
+            -Name "UserAuthentication" `
+            -Value 1
+
+          # Remove broad default inbound rules, if present
+          Get-NetFirewallRule -DisplayName "Remote Desktop - User Mode (TCP-In)" -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          Get-NetFirewallRule -DisplayName "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          # Allow RDP only from Tailscale addresses
+          New-NetFirewallRule `
+            -DisplayName "Tailscale RDP Only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Profile Any
+
+          # Allow SSH/SFTP only from Tailscale addresses
+          New-NetFirewallRule `
+            -DisplayName "Tailscale SSH SFTP Only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 22 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Profile Any
+
+          Write-Host "RDP and SSH firewall rules configured."
+
+      - name: Show Connection Information
+        shell: pwsh
+        run: |
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "       WINDOWS SERVER READY"
+          Write-Host "======================================"
+          Write-Host "Tailscale IP : $env:TAILSCALE_IP"
+          Write-Host "RDP          : $env:TAILSCALE_IP:3389"
+          Write-Host "SSH / SFTP   : $env:TAILSCALE_IP:22"
+          Write-Host "Username     : rdpadmin"
+          Write-Host "OpenCode     : Installed (CLI only)"
+          Write-Host "OpenCode API : Disabled"
+          Write-Host "======================================"
+
+      - name: Keep Runner Alive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          Write-Host "Runner will stay active for up to 330 minutes."
+
+          $EndTime = (Get-Date).AddMinutes(330)
+
+          while ((Get-Date) -lt $EndTime) {
+            $Ssh = Get-Service sshd -ErrorAction SilentlyContinue
+
+            if ($Ssh.Status -ne "Running") {
+              Start-Service sshd
+            }
+
+            $Ts = Get-Service Tailscale -ErrorAction SilentlyContinue
+
+            if ($Ts.Status -ne "Running") {
+              Start-Service Tailscale
+            }
+
+            Start-Sleep -Seconds 30
+          }
+
+          Write-Host "Keep-alive period finished."
