@@ -1,12 +1,29 @@
-name: Windows RDP + SSH SFTP + OpenCode (No API)
+
+name: Windows RDP + SSH SFTP + OpenCode (Persistent Storage)
 
 on:
   workflow_dispatch:
     inputs:
       admin_password:
-        description: "Password for the Windows admin account (minimum 16 characters)"
+        description: "Windows admin password (minimum 16 characters)"
         required: true
         type: string
+
+      mode:
+        description: "Choose server operation"
+        required: true
+        type: choice
+        default: keep_alive
+        options:
+          - keep_alive
+          - backup_and_shutdown
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-rdp-persistent
+  cancel-in-progress: false
 
 jobs:
   setup:
@@ -14,7 +31,11 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Mask input
+      # ==========================================
+      # VALIDATE INPUTS
+      # ==========================================
+
+      - name: Validate Inputs
         shell: pwsh
         env:
           ADMIN_PASSWORD: ${{ inputs.admin_password }}
@@ -31,6 +52,10 @@ jobs:
             throw "TAILSCALE_AUTHKEY secret is missing."
           }
 
+      # ==========================================
+      # INSTALL REQUIRED TOOLS
+      # ==========================================
+
       - name: Install OpenCode CLI
         shell: pwsh
         run: |
@@ -46,11 +71,37 @@ jobs:
             throw "OpenCode installation failed."
           }
 
-          $OpenCode = Get-Command opencode -ErrorAction Stop
-          Write-Host "OpenCode installed: $($OpenCode.Source)"
           opencode --version
 
-          Write-Host "OpenCode API will NOT be started in this workflow."
+          Write-Host "OpenCode API will NOT be started."
+
+      - name: Install 7-Zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if (-not (Get-Command 7z.exe -ErrorAction SilentlyContinue)) {
+            choco install 7zip -y --no-progress
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "7-Zip installation failed."
+            }
+          }
+
+          $SevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
+
+          if (-not $SevenZip) {
+            $SevenZip = Get-Item "C:\Program Files\7-Zip\7z.exe"
+          }
+
+          "SEVEN_ZIP=$($SevenZip.Source)" |
+            Out-File $env:GITHUB_ENV -Append
+
+          Write-Host "7-Zip ready."
+
+      # ==========================================
+      # WINDOWS ACCOUNT
+      # ==========================================
 
       - name: Create Windows Admin Account
         shell: pwsh
@@ -60,12 +111,16 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $Username = "rdpadmin"
-          $SecurePassword = ConvertTo-SecureString $env:ADMIN_PASSWORD -AsPlainText -Force
 
-          $User = Get-LocalUser -Name $Username -ErrorAction SilentlyContinue
+          $SecurePassword = ConvertTo-SecureString `
+            $env:ADMIN_PASSWORD -AsPlainText -Force
+
+          $User = Get-LocalUser -Name $Username `
+            -ErrorAction SilentlyContinue
 
           if ($User) {
-            Set-LocalUser -Name $Username -Password $SecurePassword
+            Set-LocalUser -Name $Username `
+              -Password $SecurePassword
           }
           else {
             New-LocalUser `
@@ -76,45 +131,63 @@ jobs:
           }
 
           $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
-          Add-LocalGroupMember -Group $AdminGroup.Name -Member $Username -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember `
+            -Group $AdminGroup.Name `
+            -Member $Username `
+            -ErrorAction SilentlyContinue
 
           $RdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
-          Add-LocalGroupMember -Group $RdpGroup.Name -Member $Username -ErrorAction SilentlyContinue
+
+          Add-LocalGroupMember `
+            -Group $RdpGroup.Name `
+            -Member $Username `
+            -ErrorAction SilentlyContinue
 
           Write-Host "Windows account configured."
+
+      # ==========================================
+      # OPENSSH
+      # ==========================================
 
       - name: Install and Configure OpenSSH
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $Capability = Get-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0"
+          $Capability = Get-WindowsCapability -Online `
+            -Name "OpenSSH.Server~~~~0.0.1.0"
 
           if ($Capability.State -ne "Installed") {
-            Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0"
+            Add-WindowsCapability -Online `
+              -Name "OpenSSH.Server~~~~0.0.1.0"
           }
 
-          Set-Service -Name sshd -StartupType Automatic
-          Start-Service -Name sshd
+          Set-Service sshd -StartupType Automatic
+          Start-Service sshd
 
           $ConfigPath = "$env:ProgramData\ssh\sshd_config"
 
-          if (Test-Path $ConfigPath) {
-            $Config = Get-Content $ConfigPath
+          $Config = Get-Content $ConfigPath
 
-            if ($Config -match '^\s*#?\s*PasswordAuthentication\s+') {
-              $Config = $Config -replace '^\s*#?\s*PasswordAuthentication\s+.*$', 'PasswordAuthentication yes'
-            }
-            else {
-              $Config += "PasswordAuthentication yes"
-            }
-
-            Set-Content -Path $ConfigPath -Value $Config
+          if ($Config -match '^\s*#?\s*PasswordAuthentication\s+') {
+            $Config = $Config -replace `
+              '^\s*#?\s*PasswordAuthentication\s+.*$', `
+              'PasswordAuthentication yes'
           }
+          else {
+            $Config += "PasswordAuthentication yes"
+          }
+
+          Set-Content -Path $ConfigPath -Value $Config
 
           Restart-Service sshd
 
           Write-Host "SSH and SFTP configured."
+
+      # ==========================================
+      # TAILSCALE
+      # ==========================================
 
       - name: Install and Connect Tailscale
         shell: pwsh
@@ -124,15 +197,17 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $Installer = "$env:TEMP\tailscale-setup.msi"
+
           $Url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
 
           Invoke-WebRequest -Uri $Url -OutFile $Installer
+
           $Install = Start-Process msiexec.exe `
             -ArgumentList "/i `"$Installer`" /qn /norestart" `
             -Wait -PassThru
 
           if ($Install.ExitCode -notin @(0, 3010)) {
-            throw "Tailscale installation failed: $($Install.ExitCode)"
+            throw "Tailscale installation failed."
           }
 
           $Tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
@@ -143,7 +218,9 @@ jobs:
 
           Start-Service Tailscale
 
-          & $Tailscale up --authkey="$env:TAILSCALE_AUTHKEY" --accept-dns=true
+          & $Tailscale up `
+            --authkey="$env:TAILSCALE_AUTHKEY" `
+            --accept-dns=true
 
           if ($LASTEXITCODE -ne 0) {
             throw "Tailscale connection failed."
@@ -152,7 +229,10 @@ jobs:
           $TailscaleIP = $null
 
           for ($i = 0; $i -lt 30; $i++) {
-            $TailscaleIP = (& $Tailscale ip -4 2>$null | Select-Object -First 1)
+            $TailscaleIP = (
+              & $Tailscale ip -4 2>$null |
+              Select-Object -First 1
+            )
 
             if ($TailscaleIP -match '^\d{1,3}(\.\d{1,3}){3}$') {
               break
@@ -165,15 +245,20 @@ jobs:
             throw "Could not obtain Tailscale IPv4 address."
           }
 
-          "TAILSCALE_IP=$TailscaleIP" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TAILSCALE_IP=$TailscaleIP" |
+            Out-File $env:GITHUB_ENV -Append
+
           Write-Host "Tailscale connected."
+
+      # ==========================================
+      # RDP AND FIREWALL
+      # ==========================================
 
       - name: Configure RDP and Tailscale Firewall
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Enable Remote Desktop
           Set-ItemProperty `
             -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
             -Name "fDenyTSConnections" `
@@ -184,14 +269,26 @@ jobs:
             -Name "UserAuthentication" `
             -Value 1
 
-          # Remove broad default inbound rules, if present
-          Get-NetFirewallRule -DisplayName "Remote Desktop - User Mode (TCP-In)" -ErrorAction SilentlyContinue |
+          Get-NetFirewallRule `
+            -DisplayName "Remote Desktop - User Mode (TCP-In)" `
+            -ErrorAction SilentlyContinue |
             Remove-NetFirewallRule
 
-          Get-NetFirewallRule -DisplayName "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue |
+          Get-NetFirewallRule `
+            -DisplayName "OpenSSH-Server-In-TCP" `
+            -ErrorAction SilentlyContinue |
             Remove-NetFirewallRule
 
-          # Allow RDP only from Tailscale addresses
+          Get-NetFirewallRule `
+            -DisplayName "Tailscale RDP Only" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          Get-NetFirewallRule `
+            -DisplayName "Tailscale SSH SFTP Only" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
           New-NetFirewallRule `
             -DisplayName "Tailscale RDP Only" `
             -Direction Inbound `
@@ -201,7 +298,6 @@ jobs:
             -RemoteAddress "100.64.0.0/10" `
             -Profile Any
 
-          # Allow SSH/SFTP only from Tailscale addresses
           New-NetFirewallRule `
             -DisplayName "Tailscale SSH SFTP Only" `
             -Direction Inbound `
@@ -211,7 +307,89 @@ jobs:
             -RemoteAddress "100.64.0.0/10" `
             -Profile Any
 
-          Write-Host "RDP and SSH firewall rules configured."
+          Write-Host "RDP and SSH firewall configured."
+
+      # ==========================================
+      # RESTORE PERSISTENT DATA
+      # ==========================================
+
+      - name: Restore Persistent Data
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $Persistent = "D:\Persistent"
+          $WorkDir = "$env:RUNNER_TEMP\state-restore"
+
+          $RepoUrl = "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git"
+
+          New-Item -ItemType Directory -Force `
+            -Path $Persistent | Out-Null
+
+          New-Item -ItemType Directory -Force `
+            -Path $WorkDir | Out-Null
+
+          Write-Host "Checking previous persistent backup..."
+
+          $Remote = & git ls-remote --heads $RepoUrl refs/heads/rdp-state
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not access the GitHub repository."
+          }
+
+          if (-not $Remote) {
+            Write-Host "No previous backup found."
+            Write-Host "Starting with an empty Persistent directory."
+            exit 0
+          }
+
+          $StateRepo = Join-Path $WorkDir "repository"
+
+          & git clone `
+            --depth 1 `
+            --single-branch `
+            --branch rdp-state `
+            $RepoUrl `
+            $StateRepo
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not download persistent backup."
+          }
+
+          $FirstPart = Join-Path $StateRepo "state.zip.001"
+
+          if (-not (Test-Path $FirstPart)) {
+            throw "Backup archive is missing."
+          }
+
+          $Parts = @(
+            Get-ChildItem $StateRepo -Filter "state.zip.*" -File |
+            Sort-Object Name
+          )
+
+          if ($Parts.Count -eq 0) {
+            throw "No archive parts found."
+          }
+
+          Write-Host "Found $($Parts.Count) archive parts."
+
+          & $env:SEVEN_ZIP x $FirstPart `
+            "-o$Persistent" -y
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Persistent data extraction failed."
+          }
+
+          Write-Host "Persistent data restored successfully."
+
+          Get-ChildItem $Persistent -Force |
+            Select-Object Name, Mode
+
+      # ==========================================
+      # CONNECTION INFORMATION
+      # ==========================================
 
       - name: Show Connection Information
         shell: pwsh
@@ -224,20 +402,219 @@ jobs:
           Write-Host "RDP          : $env:TAILSCALE_IP:3389"
           Write-Host "SSH / SFTP   : $env:TAILSCALE_IP:22"
           Write-Host "Username     : rdpadmin"
-          Write-Host "OpenCode     : Installed (CLI only)"
+          Write-Host "OpenCode     : Installed"
           Write-Host "OpenCode API : Disabled"
+          Write-Host "Persistent   : D:\Persistent"
           Write-Host "======================================"
 
-      - name: Keep Runner Alive
+      # ==========================================
+      # KEEP ALIVE / BACKUP / SHUTDOWN
+      # ==========================================
+
+      - name: Keep Alive and Backup or Backup and Shutdown
+        if: success()
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVER_MODE: ${{ inputs.mode }}
         run: |
-          $ErrorActionPreference = "Continue"
+          $ErrorActionPreference = "Stop"
 
-          Write-Host "Runner will stay active for up to 330 minutes."
+          $Persistent = "D:\Persistent"
+          $WorkDir = "$env:RUNNER_TEMP\state-backup"
+          $GitDir = Join-Path $WorkDir "repository"
+          $Archive = Join-Path $WorkDir "state.zip"
 
-          $EndTime = (Get-Date).AddMinutes(330)
+          $PartSize = 99MB
+          $BatchSize = 14
+
+          $RepoUrl = "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git"
+
+          New-Item -ItemType Directory -Force `
+            -Path $Persistent | Out-Null
+
+          New-Item -ItemType Directory -Force `
+            -Path $WorkDir | Out-Null
+
+          # ======================================
+          # BACKUP FUNCTION
+          # ======================================
+
+          function Save-PersistentState {
+
+            $ErrorActionPreference = "Stop"
+
+            Write-Host ""
+            Write-Host "======================================"
+            Write-Host "       CREATING BACKUP"
+            Write-Host "======================================"
+
+            # Ensure an empty directory is also archivable.
+            $Placeholder = Join-Path $Persistent ".persistent-placeholder"
+
+            if (-not (Get-ChildItem $Persistent -Force | Select-Object -First 1)) {
+              Set-Content $Placeholder "Persistent storage initialized."
+            }
+
+            # Create a new ZIP archive.
+            Remove-Item $WorkDir -Recurse -Force `
+              -ErrorAction SilentlyContinue
+
+            New-Item -ItemType Directory -Force `
+              -Path $WorkDir | Out-Null
+
+            $Archive = Join-Path $WorkDir "state.zip"
+
+            & $env:SEVEN_ZIP a -tzip -mx=1 -v99m `
+              $Archive "$Persistent\*"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "ZIP archive creation failed."
+            }
+
+            # Find generated archive parts.
+            $Parts = @(
+              Get-ChildItem $WorkDir -Filter "state.zip.*" -File |
+              Sort-Object Name
+            )
+
+            if ($Parts.Count -eq 0) {
+              throw "No ZIP archive parts were generated."
+            }
+
+            foreach ($Part in $Parts) {
+              if ($Part.Length -gt $PartSize) {
+                throw "Archive part exceeds the allowed size: $($Part.Name)"
+              }
+            }
+
+            Write-Host "Archive parts: $($Parts.Count)"
+            Write-Host "Starting staged Git upload..."
+
+            # Create a clean temporary Git repository.
+            $GitDir = Join-Path $WorkDir "git-repository"
+
+            New-Item -ItemType Directory -Force `
+              -Path $GitDir | Out-Null
+
+            & git init -b main $GitDir
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git initialization failed."
+            }
+
+            & git -C $GitDir config user.name "github-actions[bot]"
+            & git -C $GitDir config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            & git -C $GitDir config core.longpaths true
+
+            & git -C $GitDir remote add origin $RepoUrl
+
+            # Unique temporary branch.
+            $StageBranch = "rdp-state-staging-$env:GITHUB_RUN_ID"
+
+            $BatchNumber = 0
+
+            # Upload in batches below GitHub's 2 GB push limit.
+            for ($i = 0; $i -lt $Parts.Count; $i += $BatchSize) {
+
+              $BatchNumber++
+
+              $End = [Math]::Min(
+                $i + $BatchSize - 1,
+                $Parts.Count - 1
+              )
+
+              for ($j = $i; $j -le $End; $j++) {
+
+                $Part = $Parts[$j]
+
+                Copy-Item $Part.FullName `
+                  (Join-Path $GitDir $Part.Name)
+
+                & git -C $GitDir add -- $Part.Name
+
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Could not stage $($Part.Name)"
+                }
+              }
+
+              & git -C $GitDir commit `
+                -m "Backup batch $BatchNumber"
+
+              if ($LASTEXITCODE -ne 0) {
+                throw "Git commit failed."
+              }
+
+              Write-Host "Uploading batch $BatchNumber..."
+
+              & git -C $GitDir push --force origin `
+                "HEAD:refs/heads/$StageBranch"
+
+              if ($LASTEXITCODE -ne 0) {
+                throw "Batch $BatchNumber upload failed."
+              }
+
+              Write-Host "Batch $BatchNumber uploaded."
+            }
+
+            # Publish the complete snapshot atomically.
+            Write-Host "Publishing completed backup..."
+
+            & git -C $GitDir push --force origin `
+              "HEAD:refs/heads/rdp-state"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not publish the new backup."
+            }
+
+            Write-Host "New persistent backup published."
+
+            # Remove temporary staging branch.
+            & git -C $GitDir push origin `
+              --delete $StageBranch
+
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Temporary staging branch could not be deleted."
+            }
+
+            Write-Host ""
+            Write-Host "======================================"
+            Write-Host "       BACKUP COMPLETED"
+            Write-Host "======================================"
+            Write-Host "Parts uploaded: $($Parts.Count)"
+            Write-Host "Storage: D:\Persistent"
+          }
+
+          # ======================================
+          # MODE: BACKUP AND SHUTDOWN
+          # ======================================
+
+          if ($env:SERVER_MODE -eq "backup_and_shutdown") {
+
+            Write-Host "Backup and Shutdown mode selected."
+
+            Save-PersistentState
+
+            Write-Host ""
+            Write-Host "Backup successful."
+            Write-Host "The GitHub Runner will now terminate."
+
+            exit 0
+          }
+
+          # ======================================
+          # MODE: KEEP ALIVE
+          # ======================================
+
+          Write-Host "Keep Alive mode selected."
+          Write-Host "Automatic backup interval: 30 minutes."
+
+          $EndTime = (Get-Date).AddMinutes(300)
 
           while ((Get-Date) -lt $EndTime) {
+
+            Start-Sleep -Seconds 30
+
             $Ssh = Get-Service sshd -ErrorAction SilentlyContinue
 
             if ($Ssh.Status -ne "Running") {
@@ -250,7 +627,23 @@ jobs:
               Start-Service Tailscale
             }
 
-            Start-Sleep -Seconds 30
+            if ((Get-Date) -ge $NextBackup) {
+              try {
+                Save-PersistentState
+              }
+              catch {
+                Write-Warning "Periodic backup failed: $_"
+                Write-Warning "Previous published backup remains available."
+              }
+
+              $NextBackup = (Get-Date).AddMinutes(30)
+            }
           }
 
-          Write-Host "Keep-alive period finished."
+          # Final backup before the runner terminates.
+          Write-Host "Keep Alive period finished."
+
+          Save-PersistentState
+
+          Write-Host "Final backup completed."
+          Write-Host "Runner will now terminate."
