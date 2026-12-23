@@ -1,0 +1,167 @@
+name: Stop Server & Backup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  request-stop:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Find Active Windows Server
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+
+          RESPONSE=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${API}/actions/workflows/windows-rdp.yml/runs?status=in_progress&per_page=20")
+
+          RUN_ID=$(echo "$RESPONSE" | jq -r '
+            [.workflow_runs[] | select(.status == "in_progress")]
+            | sort_by(.created_at)
+            | last
+            | .id // empty
+          ')
+
+          if [ -z "$RUN_ID" ]; then
+            echo "No active Windows RDP workflow was found."
+            exit 1
+          fi
+
+          echo "Active server run: $RUN_ID"
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Create or Update Stop Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_RUN_ID: ${{ steps.find.outputs.run_id }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $ApiBase = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+
+          $Headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+
+          function Get-StatusCode($ErrorRecord) {
+            try {
+              return [int]$ErrorRecord.Exception.Response.StatusCode
+            }
+            catch {
+              return 0
+            }
+          }
+
+          Write-Host "Target server run: $env:TARGET_RUN_ID"
+
+          # Check whether the control branch already exists.
+          $ControlBranchExists = $false
+
+          try {
+            $null = Invoke-RestMethod `
+              -Uri "$ApiBase/git/ref/heads/rdp-control" `
+              -Headers $Headers `
+              -Method Get
+
+            $ControlBranchExists = $true
+          }
+          catch {
+            if ((Get-StatusCode $_) -ne 404) {
+              throw "Could not check rdp-control branch: $_"
+            }
+          }
+
+          # Create the control branch if this is the first stop request.
+          if (-not $ControlBranchExists) {
+            $DefaultBranch = "${{ github.event.repository.default_branch }}"
+            $EncodedBranch = [uri]::EscapeDataString($DefaultBranch)
+
+            $DefaultRef = Invoke-RestMethod `
+              -Uri "$ApiBase/git/ref/heads/$EncodedBranch" `
+              -Headers $Headers `
+              -Method Get
+
+            $CreateRefBody = @{
+              ref = "refs/heads/rdp-control"
+              sha = $DefaultRef.object.sha
+            } | ConvertTo-Json
+
+            Invoke-RestMethod `
+              -Uri "$ApiBase/git/refs" `
+              -Headers $Headers `
+              -Method Post `
+              -ContentType "application/json" `
+              -Body $CreateRefBody | Out-Null
+
+            Write-Host "Created rdp-control branch."
+          }
+
+          # Check whether stop.json already exists.
+          $FileUrl = "$ApiBase/contents/stop.json?ref=rdp-control"
+          $ExistingFile = $null
+
+          try {
+            $ExistingFile = Invoke-RestMethod `
+              -Uri $FileUrl `
+              -Headers $Headers `
+              -Method Get
+          }
+          catch {
+            if ((Get-StatusCode $_) -ne 404) {
+              throw "Could not inspect stop.json: $_"
+            }
+          }
+
+          $StopRequest = @{
+            target_run_id = "$env:TARGET_RUN_ID"
+            requested_at = (Get-Date).ToUniversalTime().ToString("o")
+            action = "stop_and_backup"
+          } | ConvertTo-Json -Compress
+
+          $EncodedContent = [Convert]::ToBase64String(
+            [System.Text.Encoding]::UTF8.GetBytes($StopRequest)
+          )
+
+          $Body = @{
+            message = "Request server stop and final backup"
+            content = $EncodedContent
+            branch = "rdp-control"
+          }
+
+          if ($ExistingFile) {
+            $Body.sha = $ExistingFile.sha
+          }
+
+          $JsonBody = $Body | ConvertTo-Json -Depth 5
+
+          Invoke-RestMethod `
+            -Uri "$ApiBase/contents/stop.json" `
+            -Headers $Headers `
+            -Method Put `
+            -ContentType "application/json" `
+            -Body $JsonBody | Out-Null
+
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "       STOP REQUEST SENT"
+          Write-Host "======================================"
+          Write-Host "Target Run : $env:TARGET_RUN_ID"
+          Write-Host "Signal     : rdp-control/stop.json"
+          Write-Host "Action     : Final backup and shutdown"
+          Write-Host "======================================"
