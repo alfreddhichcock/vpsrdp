@@ -1,3 +1,4 @@
+
 name: Windows RDP + SSH SFTP + OpenCode
 
 on:
@@ -22,6 +23,9 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      # --------------------------------------------------
+      # 1. Validate Inputs
+      # --------------------------------------------------
       - name: Validate Inputs
         shell: pwsh
         env:
@@ -31,14 +35,17 @@ jobs:
           Write-Host "::add-mask::$env:ADMIN_PASSWORD"
           Write-Host "::add-mask::$env:TAILSCALE_AUTHKEY"
 
-          if ($env:ADMIN_PASSWORD.Length -lt 16) {
+          if ([string]::IsNullOrWhiteSpace($env:ADMIN_PASSWORD) -or $env:ADMIN_PASSWORD.Length -lt 16) {
             throw "Password must be at least 16 characters."
           }
 
-          if (-not $env:TAILSCALE_AUTHKEY) {
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
             throw "TAILSCALE_AUTHKEY secret is missing."
           }
 
+      # --------------------------------------------------
+      # 2. Install OpenCode CLI
+      # --------------------------------------------------
       - name: Install OpenCode CLI
         shell: pwsh
         run: |
@@ -55,8 +62,12 @@ jobs:
           }
 
           opencode --version
+
           Write-Host "OpenCode API will NOT be started."
 
+      # --------------------------------------------------
+      # 3. Install 7-Zip
+      # --------------------------------------------------
       - name: Install 7-Zip
         shell: pwsh
         run: |
@@ -90,6 +101,9 @@ jobs:
 
           Write-Host "7-Zip ready: $SevenZipPath"
 
+      # --------------------------------------------------
+      # 4. Create Windows Admin Account
+      # --------------------------------------------------
       - name: Create Windows Admin Account
         shell: pwsh
         env:
@@ -98,6 +112,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $Username = "rdpadmin"
+
           $SecurePassword = ConvertTo-SecureString `
             $env:ADMIN_PASSWORD -AsPlainText -Force
 
@@ -115,12 +130,14 @@ jobs:
           }
 
           $AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+
           Add-LocalGroupMember `
             -Group $AdminGroup.Name `
             -Member $Username `
             -ErrorAction SilentlyContinue
 
           $RdpGroup = Get-LocalGroup -SID "S-1-5-32-555"
+
           Add-LocalGroupMember `
             -Group $RdpGroup.Name `
             -Member $Username `
@@ -128,6 +145,9 @@ jobs:
 
           Write-Host "Windows account configured."
 
+      # --------------------------------------------------
+      # 5. Install and Configure OpenSSH
+      # --------------------------------------------------
       - name: Install and Configure OpenSSH
         shell: pwsh
         run: |
@@ -157,10 +177,14 @@ jobs:
           }
 
           Set-Content -Path $ConfigPath -Value $Config
+
           Restart-Service sshd
 
           Write-Host "SSH and SFTP configured."
 
+      # --------------------------------------------------
+      # 6. Install and Connect Tailscale
+      # --------------------------------------------------
       - name: Install and Connect Tailscale
         shell: pwsh
         env:
@@ -219,6 +243,9 @@ jobs:
 
           Write-Host "Tailscale connected."
 
+      # --------------------------------------------------
+      # 7. Configure RDP and Firewall
+      # --------------------------------------------------
       - name: Configure RDP and Tailscale Firewall
         shell: pwsh
         run: |
@@ -274,6 +301,9 @@ jobs:
 
           Write-Host "RDP and SSH firewall configured."
 
+      # --------------------------------------------------
+      # 8. Restore Persistent Data
+      # --------------------------------------------------
       - name: Restore Persistent Data
         shell: pwsh
         env:
@@ -283,72 +313,82 @@ jobs:
 
           $Persistent = "D:\Persistent"
           $WorkDir = "$env:RUNNER_TEMP\state-restore"
-          $RepoUrl = "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git"
 
-          $Headers = @{
-            Authorization = "Bearer $env:GH_TOKEN"
-            Accept = "application/vnd.github+json"
-            "X-GitHub-Api-Version" = "2022-11-28"
-          }
+          $RepoUrl = "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git"
 
           New-Item -ItemType Directory -Force -Path $Persistent | Out-Null
           New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
           Write-Host "Checking previous persistent backup..."
 
-          $Remote = & git ls-remote --heads $RepoUrl refs/heads/rdp-state
+          & git ls-remote --heads $RepoUrl refs/heads/rdp-state
 
           if ($LASTEXITCODE -ne 0) {
             throw "Could not access the GitHub repository."
           }
 
+          $Remote = & git ls-remote --heads $RepoUrl refs/heads/rdp-state
+
           if (-not $Remote) {
             Write-Host "No previous backup found."
             Write-Host "Starting with an empty Persistent directory."
-            exit 0
           }
+          else {
+            $StateRepo = Join-Path $WorkDir "repository"
 
-          $StateRepo = Join-Path $WorkDir "repository"
+            & git clone `
+              --depth 1 `
+              --single-branch `
+              --branch rdp-state `
+              $RepoUrl `
+              $StateRepo
 
-          & git clone `
-            --depth 1 `
-            --single-branch `
-            --branch rdp-state `
-            $RepoUrl `
-            $StateRepo
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not download persistent backup."
+            }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not download persistent backup."
+            $FirstPart = Join-Path $StateRepo "state.zip.001"
+
+            if (-not (Test-Path $FirstPart)) {
+              throw "Backup archive is missing."
+            }
+
+            $Parts = @(
+              Get-ChildItem $StateRepo -Filter "state.zip.*" -File |
+              Sort-Object Name
+            )
+
+            if ($Parts.Count -eq 0) {
+              throw "No archive parts found."
+            }
+
+            Write-Host "Found $($Parts.Count) archive parts."
+
+            Write-Host "Checking archive integrity..."
+
+            & $env:SEVEN_ZIP t $FirstPart
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Backup archive integrity check failed."
+            }
+
+            Write-Host "Extracting persistent data..."
+
+            & $env:SEVEN_ZIP x $FirstPart "-o$Persistent" -y
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Persistent data extraction failed."
+            }
+
+            Write-Host "Persistent data restored successfully."
           }
-
-          $FirstPart = Join-Path $StateRepo "state.zip.001"
-
-          if (-not (Test-Path $FirstPart)) {
-            throw "Backup archive is missing."
-          }
-
-          $Parts = @(
-            Get-ChildItem $StateRepo -Filter "state.zip.*" -File |
-            Sort-Object Name
-          )
-
-          if ($Parts.Count -eq 0) {
-            throw "No archive parts found."
-          }
-
-          Write-Host "Found $($Parts.Count) archive parts."
-
-          & $env:SEVEN_ZIP x $FirstPart "-o$Persistent" -y
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Persistent data extraction failed."
-          }
-
-          Write-Host "Persistent data restored successfully."
 
           Get-ChildItem $Persistent -Force |
             Select-Object Name, Mode
 
+      # --------------------------------------------------
+      # 9. Show Connection Information
+      # --------------------------------------------------
       - name: Show Connection Information
         shell: pwsh
         run: |
@@ -365,6 +405,9 @@ jobs:
           Write-Host "Persistent   : D:\Persistent"
           Write-Host "======================================"
 
+      # --------------------------------------------------
+      # 10. Keep Alive, Automatic Backup and Remote Stop
+      # --------------------------------------------------
       - name: Keep Alive, Automatic Backup and Remote Stop
         shell: pwsh
         env:
@@ -374,8 +417,11 @@ jobs:
 
           $Persistent = "D:\Persistent"
           $WorkDir = "$env:RUNNER_TEMP\state-backup"
-          $GitDir = Join-Path $WorkDir "repository"
-          $PartSize = 99MB
+
+          # Each archive volume is 45 MB.
+          $PartSize = 45MB
+
+          # Number of volumes uploaded per batch.
           $BatchSize = 14
 
           $Headers = @{
@@ -385,10 +431,14 @@ jobs:
           }
 
           $ApiBase = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+
           $RepoUrl = "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git"
 
           New-Item -ItemType Directory -Force -Path $Persistent | Out-Null
 
+          # ------------------------------------------------
+          # Read Remote Stop Request
+          # ------------------------------------------------
           function Get-StopRequest {
             $Url = "$ApiBase/contents/stop.json?ref=rdp-control"
 
@@ -399,6 +449,7 @@ jobs:
                 -Method Get
 
               $Encoded = ($Result.content -replace '\s', '')
+
               $Decoded = [System.Text.Encoding]::UTF8.GetString(
                 [Convert]::FromBase64String($Encoded)
               )
@@ -406,17 +457,106 @@ jobs:
               return ($Decoded | ConvertFrom-Json)
             }
             catch {
-              $Status = $_.Exception.Response.StatusCode.value__
+              $Status = $null
+
+              if ($_.Exception.Response) {
+                $Status = [int]$_.Exception.Response.StatusCode
+              }
 
               if ($Status -eq 404) {
                 return $null
               }
 
               Write-Warning "Could not check remote stop request: $_"
+
               return $null
             }
           }
 
+          # ------------------------------------------------
+          # Publish Backup Commit to rdp-state
+          # ------------------------------------------------
+          function Publish-BackupCommit {
+            param(
+              [Parameter(Mandatory = $true)]
+              [string]$CommitSha
+            )
+
+            # GET uses singular "ref".
+            $GetRefUrl = "$ApiBase/git/ref/heads/rdp-state"
+
+            # PATCH uses plural "refs".
+            $UpdateRefUrl = "$ApiBase/git/refs/heads/rdp-state"
+
+            $RefExists = $false
+
+            try {
+              $ExistingRef = Invoke-RestMethod `
+                -Uri $GetRefUrl `
+                -Headers $Headers `
+                -Method Get
+
+              $RefExists = $true
+            }
+            catch {
+              $Status = $null
+
+              if ($_.Exception.Response) {
+                $Status = [int]$_.Exception.Response.StatusCode
+              }
+
+              if ($Status -ne 404) {
+                throw "Could not inspect rdp-state branch. HTTP status: $Status. Details: $_"
+              }
+            }
+
+            $RefBody = @{
+              sha = $CommitSha
+              force = $true
+            } | ConvertTo-Json
+
+            if ($RefExists) {
+              Write-Host "Updating existing rdp-state branch..."
+
+              Invoke-RestMethod `
+                -Uri $UpdateRefUrl `
+                -Headers $Headers `
+                -Method Patch `
+                -ContentType "application/json" `
+                -Body $RefBody | Out-Null
+            }
+            else {
+              Write-Host "Creating rdp-state branch..."
+
+              $CreateBody = @{
+                ref = "refs/heads/rdp-state"
+                sha = $CommitSha
+              } | ConvertTo-Json
+
+              Invoke-RestMethod `
+                -Uri "$ApiBase/git/refs" `
+                -Headers $Headers `
+                -Method Post `
+                -ContentType "application/json" `
+                -Body $CreateBody | Out-Null
+            }
+
+            # Verify that the branch points to the expected commit.
+            $VerifiedRef = Invoke-RestMethod `
+              -Uri $GetRefUrl `
+              -Headers $Headers `
+              -Method Get
+
+            if ($VerifiedRef.object.sha -ne $CommitSha) {
+              throw "Backup publication verification failed. Expected $CommitSha but found $($VerifiedRef.object.sha)."
+            }
+
+            Write-Host "rdp-state branch successfully verified."
+          }
+
+          # ------------------------------------------------
+          # Create and Upload Persistent Backup
+          # ------------------------------------------------
           function Save-PersistentState {
             $ErrorActionPreference = "Stop"
 
@@ -431,12 +571,16 @@ jobs:
               Set-Content $Placeholder "Persistent storage initialized."
             }
 
+            # Start with a clean temporary directory.
             Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+
             New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
             $Archive = Join-Path $WorkDir "state.zip"
 
-            & $env:SEVEN_ZIP a -tzip -mx=1 -v99m $Archive "$Persistent\*"
+            Write-Host "Creating split ZIP archive..."
+
+            & $env:SEVEN_ZIP a -tzip -mx=1 -v45m $Archive "$Persistent\*"
 
             if ($LASTEXITCODE -ne 0) {
               throw "ZIP archive creation failed."
@@ -453,38 +597,60 @@ jobs:
 
             foreach ($Part in $Parts) {
               if ($Part.Length -gt $PartSize) {
-                throw "Archive part exceeds 99 MB: $($Part.Name)"
+                throw "Archive part exceeds 45 MB: $($Part.Name)"
               }
             }
 
             Write-Host "Archive parts: $($Parts.Count)"
+
+            $TotalArchiveSize = ($Parts | Measure-Object -Property Length -Sum).Sum
+
+            Write-Host "Total archive size: $([Math]::Round($TotalArchiveSize / 1MB, 2)) MB"
+
             Write-Host "Starting staged Git upload..."
 
+            # Create a new temporary Git repository.
             $GitDir = Join-Path $WorkDir "git-repository"
+
             New-Item -ItemType Directory -Force -Path $GitDir | Out-Null
 
             & git init -b main $GitDir
+
             if ($LASTEXITCODE -ne 0) {
               throw "Git initialization failed."
             }
 
             & git -C $GitDir config user.name "github-actions[bot]"
+
             & git -C $GitDir config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
             & git -C $GitDir config core.longpaths true
+
             & git -C $GitDir remote add origin $RepoUrl
 
+            if ($LASTEXITCODE -ne 0) {
+              throw "Git remote configuration failed."
+            }
+
             $StageBranch = "rdp-state-staging-$env:GITHUB_RUN_ID"
+
             $BatchNumber = 0
 
+            # Upload archive volumes in batches.
             for ($i = 0; $i -lt $Parts.Count; $i += $BatchSize) {
               $BatchNumber++
 
-              $End = [Math]::Min($i + $BatchSize - 1, $Parts.Count - 1)
+              $End = [Math]::Min(
+                $i + $BatchSize - 1,
+                $Parts.Count - 1
+              )
 
               for ($j = $i; $j -le $End; $j++) {
                 $Part = $Parts[$j]
 
-                Copy-Item $Part.FullName (Join-Path $GitDir $Part.Name)
+                Copy-Item `
+                  $Part.FullName `
+                  (Join-Path $GitDir $Part.Name)
 
                 & git -C $GitDir add -- $Part.Name
 
@@ -507,9 +673,13 @@ jobs:
                 throw "Batch $BatchNumber upload failed."
               }
 
-              Write-Host "Batch $BatchNumber uploaded."
+              Write-Host "Batch $BatchNumber uploaded successfully."
             }
 
+            # ------------------------------------------------
+            # Publish the completed backup
+            # ------------------------------------------------
+            Write-Host "All batches uploaded."
             Write-Host "Publishing completed backup through GitHub API..."
 
             $FinalCommit = (& git -C $GitDir rev-parse HEAD).Trim()
@@ -518,54 +688,22 @@ jobs:
               throw "Could not determine final backup commit."
             }
 
-            $RefUrl = "$ApiBase/git/ref/heads/rdp-state"
-            $RefExists = $false
+            Write-Host "Final backup commit: $FinalCommit"
 
-            try {
-              $null = Invoke-RestMethod -Uri $RefUrl -Headers $Headers -Method Get
-              $RefExists = $true
-            }
-            catch {
-              $Status = $_.Exception.Response.StatusCode.value__
+            Publish-BackupCommit -CommitSha $FinalCommit
 
-              if ($Status -ne 404) {
-                throw "Could not inspect rdp-state branch: $_"
-              }
-            }
+            Write-Host "New persistent backup published and verified."
 
-            $RefBody = @{
-              sha = $FinalCommit
-              force = $true
-            } | ConvertTo-Json
-
-            if ($RefExists) {
-              Invoke-RestMethod `
-                -Uri $RefUrl `
-                -Headers $Headers `
-                -Method Patch `
-                -ContentType "application/json" `
-                -Body $RefBody | Out-Null
-            }
-            else {
-              $CreateBody = @{
-                ref = "refs/heads/rdp-state"
-                sha = $FinalCommit
-              } | ConvertTo-Json
-
-              Invoke-RestMethod `
-                -Uri "$ApiBase/git/refs" `
-                -Headers $Headers `
-                -Method Post `
-                -ContentType "application/json" `
-                -Body $CreateBody | Out-Null
-            }
-
-            Write-Host "New persistent backup published."
+            # Delete temporary staging branch only after verification.
+            Write-Host "Deleting temporary staging branch..."
 
             & git -C $GitDir push origin --delete $StageBranch
 
             if ($LASTEXITCODE -ne 0) {
               Write-Warning "Temporary staging branch could not be deleted."
+            }
+            else {
+              Write-Host "Temporary staging branch deleted."
             }
 
             Write-Host ""
@@ -574,52 +712,74 @@ jobs:
             Write-Host "======================================"
             Write-Host "Parts uploaded: $($Parts.Count)"
             Write-Host "Storage: D:\Persistent"
+            Write-Host "======================================"
           }
 
+          # ------------------------------------------------
+          # Keep Alive Loop
+          # ------------------------------------------------
           Write-Host "Keep Alive mode started."
           Write-Host "Automatic backup interval: 30 minutes."
           Write-Host "Remote stop polling interval: 15 seconds."
 
           $EndTime = (Get-Date).AddMinutes(300)
+
           $NextBackup = (Get-Date).AddMinutes(30)
+
           $StopRequested = $false
 
           while ((Get-Date) -lt $EndTime) {
             Start-Sleep -Seconds 15
 
+            # Ensure SSH remains available.
             $Ssh = Get-Service sshd -ErrorAction SilentlyContinue
+
             if ($Ssh -and $Ssh.Status -ne "Running") {
               Start-Service sshd
             }
 
+            # Ensure Tailscale remains available.
             $Ts = Get-Service Tailscale -ErrorAction SilentlyContinue
+
             if ($Ts -and $Ts.Status -ne "Running") {
               Start-Service Tailscale
             }
 
+            # Check remote stop request.
             $Request = Get-StopRequest
 
-            if ($Request -and "$($Request.target_run_id)" -eq "$env:GITHUB_RUN_ID") {
-              Write-Host "Remote stop request received."
+            if (
+              $Request -and
+              "$($Request.target_run_id)" -eq "$env:GITHUB_RUN_ID"
+            ) {
+              if (-not $StopRequested) {
+                Write-Host "Remote stop request received."
+              }
+
               $StopRequested = $true
             }
 
+            # Final backup before remote shutdown.
             if ($StopRequested) {
               Write-Host "Starting final backup before stopping..."
 
               try {
                 Save-PersistentState
+
                 Write-Host "Final backup successful."
                 Write-Host "Stopping this runner now."
+
                 exit 0
               }
               catch {
                 Write-Warning "Final backup failed: $_"
                 Write-Warning "The server will remain active and retry."
+
                 Start-Sleep -Seconds 60
               }
             }
 
+            # Periodic backup.
             if ((Get-Date) -ge $NextBackup) {
               try {
                 Save-PersistentState
@@ -632,6 +792,9 @@ jobs:
             }
           }
 
+          # ------------------------------------------------
+          # Maximum Runtime Reached
+          # ------------------------------------------------
           Write-Host "Maximum Keep Alive period reached."
           Write-Host "Creating final backup..."
 
